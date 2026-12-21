@@ -21,6 +21,7 @@ type Server struct {
 	recordings  *recordingManager
 	credentials *credentialManager
 	coreService webProxyService
+	routes      *routeStore
 }
 
 func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
@@ -34,9 +35,10 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 			ResponseHeaderTimeout: 30 * time.Second,
 		},
 		auth:        proxyAuth{sessions: make(map[string]*proxySession)},
-		credentials: newCredentialManager(coreService),
 		coreService: coreService,
 	}
+	proxy.routes = newRouteStore(proxy.transport)
+	proxy.credentials = newCredentialManager(gatewayRecorder{webProxyService: coreService, routes: proxy.routes})
 	if recordingRoot != "" {
 		manager, err := newRecordingManager(recordingRoot, ffmpegPath)
 		if err != nil {
@@ -92,13 +94,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 
 	if r.Method == http.MethodConnect {
-		s.serveTunnel(w, r)
+		s.serveTunnel(w, r, auth.route)
 		return
 	}
-	s.serveHTTP(w, r)
+	s.serveHTTP(w, r, auth.route)
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, route *gatewayRoute) {
 	if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 		http.Error(w, "unsupported target scheme", http.StatusBadRequest)
 		return
@@ -108,7 +110,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	outbound.RequestURI = ""
 	removeHopByHopHeaders(outbound.Header)
 
-	response, err := s.transport.RoundTrip(outbound)
+	transport := s.transport
+	if route != nil {
+		transport = route.transport
+	}
+	response, err := transport.RoundTrip(outbound)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		logger.Warnf("Web proxy request to %s failed: %s", r.URL.Host, err)
@@ -123,8 +129,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	logger.Infof("Web proxy %s %s -> %d", r.Method, r.URL.Host, response.StatusCode)
 }
 
-func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request) {
-	upstream, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(r.Context(), "tcp", r.Host)
+func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, route *gatewayRoute) {
+	dial := (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+	if route != nil {
+		dial = route.dial
+	}
+	upstream, err := dial(r.Context(), "tcp", r.Host)
 	if err != nil {
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		logger.Warnf("Web proxy CONNECT to %s failed: %s", r.Host, err)

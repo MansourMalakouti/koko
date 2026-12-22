@@ -29,6 +29,7 @@ type Server struct {
 	coreService   webProxyService
 	forbiddenAddr func(netip.Addr) bool
 	internal      *internalTargetBlocker
+	routes        *routeStore
 }
 
 func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService webProxyService) (*Server, error) {
@@ -39,7 +40,6 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 	proxy := &Server{
 		proxyPolicy:   policy,
 		auth:          proxyAuth{sessions: make(map[string]*proxySession)},
-		credentials:   newCredentialManager(coreService),
 		coreService:   coreService,
 		forbiddenAddr: forbiddenTargetAddr,
 		internal:      newInternalTargetBlocker(nil),
@@ -52,6 +52,8 @@ func NewServer(bindHost, port, recordingRoot, ffmpegPath string, coreService web
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	proxy.routes = newRouteStore(proxy.transport)
+	proxy.credentials = newCredentialManager(gatewayRecorder{webProxyService: coreService, routes: proxy.routes})
 	if recordingRoot != "" {
 		manager, err := newRecordingManager(recordingRoot, ffmpegPath)
 		if err != nil {
@@ -148,19 +150,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(ctx)
 
 	if r.Method == http.MethodConnect {
-		s.serveTunnel(w, r, auth.id, allowedTarget)
+		s.serveTunnel(w, r, auth.id, allowedTarget, auth.route)
 		return
 	}
-	s.serveHTTP(w, r, auth.id)
+	s.serveHTTP(w, r, auth.id, auth.route)
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, sessionID string) {
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, sessionID string, route *gatewayRoute) {
 	outbound := r.Clone(r.Context())
 	outbound.RequestURI = ""
 	removeHopByHopHeaders(outbound.Header)
 
-	response, err := s.transport.RoundTrip(outbound)
-	if errors.Is(err, errTargetNotAllowed) {
+	transport := s.transport
+	if route != nil {
+		transport = route.transport
+	}
+	response, err := transport.RoundTrip(outbound)
+	if errors.Is(err, errTargetNotAllowed) || errors.Is(err, errOutsideAsset) {
 		denyTarget(w, sessionID, r.URL.Host)
 		return
 	}
@@ -178,9 +184,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, sessionID str
 	logger.Infof("Web proxy %s %s -> %d", r.Method, r.URL.Host, response.StatusCode)
 }
 
-func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, sessionID, target string) {
-	upstream, err := s.dialer.DialContext(r.Context(), "tcp", target)
-	if errors.Is(err, errTargetNotAllowed) {
+func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, sessionID, target string, route *gatewayRoute) {
+	dial := s.dialer.DialContext
+	if route != nil {
+		dial = route.dial
+	}
+	upstream, err := dial(r.Context(), "tcp", target)
+	if errors.Is(err, errTargetNotAllowed) || errors.Is(err, errOutsideAsset) {
 		denyTarget(w, sessionID, target)
 		return
 	}

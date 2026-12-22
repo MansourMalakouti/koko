@@ -32,6 +32,7 @@ type proxySession struct {
 
 	// A nonempty recording keeps this reservation even after upload.
 	recordingID string
+	route       *gatewayRoute
 }
 
 type proxyAuth struct {
@@ -45,13 +46,24 @@ func validatedProxyTicket(r *http.Request, tokenID string) (*auth.ConnectTicket,
 }
 
 func (s *Server) registerProxySession(apiSession *model.Session, ticketID string, targets targetPolicy) error {
+	// Fail closed: without the recorded route we must not fall back to a direct connection.
+	var route *gatewayRoute
+	if s.routes != nil {
+		ticket, ok := auth.ConnectTickets.Get(ticketID)
+		if !ok {
+			return errors.New("connect ticket expired")
+		}
+		if route, ok = s.routes.take(ticket.TokenID); !ok {
+			return errors.New("Web proxy route is missing")
+		}
+	}
 	s.auth.mu.Lock()
 	defer s.auth.mu.Unlock()
 	if len(s.auth.sessions) >= maxCredentialSessions {
 		return errors.New("too many Web proxy sessions")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	current := &proxySession{session: *apiSession, id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now(), targets: targets}
+	current := &proxySession{session: *apiSession, id: apiSession.ID, ticket: ticketID, ctx: ctx, cancel: cancel, lastSeen: time.Now(), targets: targets, route: route}
 	s.auth.sessions[current.id] = current
 	var expire func()
 	expire = func() {
@@ -138,6 +150,9 @@ func (s *Server) closeProxySession(id string) error {
 	s.auth.mu.Unlock()
 	if current == nil {
 		return nil
+	}
+	if current.route != nil {
+		current.route.close()
 	}
 	session.RemoveSessionById(id)
 	auth.ConnectTickets.Delete(current.ticket)
